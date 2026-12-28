@@ -201,3 +201,9 @@ The ZIP contains the installer, required Klipper compatibility files, configurat
 - Creality K1 root/SSH workflow: https://guilouz.github.io/Creality-Helper-Script-Wiki/firmwares/install-and-update-rooted-firmware-k1/
 - BIGTREETECH Eddy hardware/mounting: https://neo.bttwiki.com/zh/docs/accessories-docs/sensor/eddy/eddy-hardware
 - BIGTREETECH Eddy calibration reference: https://github.com/bigtreetech/Eddy
+
+## R2.4 Eddy reliability source prerelease (v2.4.0)
+
+The [R2.4 source supplement](reliability/r2.4/README.md) includes reviewed source deltas, exact-source manifests, offline reconstruction and reverse patches, regression tests, [qualification evidence and limits](reliability/r2.4/QUALIFICATION.md), and [downloadable source/rollback archives and checksums](reliability/r2.4/dist/SHA256SUMS). It targets the specifically audited CrealityOS 2.3.5.33 installation, not stock Klipper or arbitrary printer builds.
+
+**This is not a new printer installer.** The existing v1.0.2 installation path is unchanged. Do not apply these patches directly to a printer, or run the existing installer over a working R2.4 installation. Eddy loss still requires safe shutdown and full restart; printing after disconnect and live reconnection are not supported. One reference-machine test print is not general hardware or multicolor qualification.

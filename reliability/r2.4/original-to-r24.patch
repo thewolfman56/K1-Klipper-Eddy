@@ -1,0 +1,1823 @@
+--- a/extras/auto_addr_wrapper.py
++++ b/extras/auto_addr_wrapper.py
+@@ -427,0 +428,2 @@
++        if self.printer.is_shutdown():
++            return
+@@ -436,0 +439,2 @@
++        if self.printer.is_shutdown():
++            return
+@@ -573,0 +578,2 @@
++                if self.printer.is_shutdown():
++                    return
+--- a/extras/eddy_z_acquire.py
++++ b/extras/eddy_z_acquire.py
+@@ -12,0 +13 @@
++from .upgrade.ldc1612 import EddyVerifiedWindow, EddyRawAudit, EddyElectricalAudit
+@@ -25,0 +27,10 @@
++        for name, cb in (
++                ("EDDY_REGISTER_STATUS", self.cmd_EDDY_REGISTER_STATUS),
++                ("EDDY_DRIVE_CURRENT_TEST", self.cmd_EDDY_DRIVE_CURRENT_TEST),
++                ("EDDY_SENSOR_QUALIFY", self.cmd_EDDY_SENSOR_QUALIFY)):
++            self.gcode.register_command(name, cb,
++                desc="R2.3 cold stationary electrical diagnostic only")
++        self.gcode.register_command(
++            "EDDY_RAW_AUDIT", self.cmd_EDDY_RAW_AUDIT,
++            desc="Cold stationary raw conversion audit; no probing"
++        )
+@@ -49,0 +61,88 @@
++    def cmd_EDDY_REGISTER_STATUS(self, gcmd):
++        sensor = self.printer.lookup_object(self.probe_name).sensor_helper
++        audit = EddyElectricalAudit(self.printer, sensor, 250, 5.)
++        if sensor._raw_audit is not None or sensor.batch_bulk.is_started or sensor.batch_bulk.client_cbs:
++            raise gcmd.error("R2.3 register readback requires exclusive idle sensor")
++        sensor._raw_audit = audit
++        try:
++            regs = audit.read_registers()
++            gcmd.respond_info("R2.3 idle register readback (no writes, not homing qualification): "
++                + " ".join("%02x:%04x" % kv for kv in sorted(regs.items()))
++                + " IDRIVE=%d INIT_IDRIVE=%d" %
++                ((regs[0x1e] >> 11) & 31, (regs[0x1e] >> 6) & 31))
++        finally:
++            if sensor.batch_bulk.is_started or sensor.batch_bulk.client_cbs:
++                sensor.get_mcu().eddy_r2_fault("R2.3 unexpected reader during register audit")
++                raise gcmd.error("R2.3 exclusive reader lost; restart required")
++            sensor._raw_audit = None
++
++    def cmd_EDDY_DRIVE_CURRENT_TEST(self, gcmd):
++        if gcmd.get_int("CONFIRM", 0) != 1:
++            raise gcmd.error("R2.3 candidate test requires CONFIRM=1 after stationary review")
++        self._electrical_capture(gcmd, True)
++
++    def cmd_EDDY_SENSOR_QUALIFY(self, gcmd):
++        self._electrical_capture(gcmd, False)
++
++    def _electrical_capture(self, gcmd, candidate):
++        target = gcmd.get_int("SAMPLES", 1000 if candidate else 5000,
++                              minval=1000, maxval=5000)
++        timeout = gcmd.get_float("TIMEOUT", 30., minval=8., maxval=30.)
++        sensor = self.printer.lookup_object(self.probe_name).sensor_helper
++        audit = EddyElectricalAudit(self.printer, sensor, target, timeout, candidate)
++        gcmd.respond_info("R2.3 stationary diagnostic only; no motion, heating or persistence")
++        self._run_raw_audit(gcmd, sensor, audit)
++        if not audit.qualified():
++            raise gcmd.error("R2.3 electrical window HOLD; see report; no homing qualification")
++        gcmd.respond_info("R2.3 DIAGNOSTIC COMPLETE; NOT A HOMING OR PRINT SAFETY PASS")
++
++    def cmd_EDDY_RAW_AUDIT(self, gcmd):
++        target = gcmd.get_int("SAMPLES", 1000, minval=250, maxval=5000)
++        timeout = gcmd.get_float("TIMEOUT", 8., minval=2., maxval=30.)
++        probe = self.printer.lookup_object(self.probe_name)
++        sensor = probe.sensor_helper
++        mcu = sensor.get_mcu()
++        audit = EddyRawAudit(self.printer, mcu, target, timeout)
++        gcmd.respond_info("EDDY_RAW_AUDIT: no motor movement, no heating, diagnostic only")
++        self._run_raw_audit(gcmd, sensor, audit)
++        gcmd.respond_info("EDDY_RAW_AUDIT CAPTURE COMPLETE; NOT A SENSOR SAFETY PASS")
++
++    def _run_raw_audit(self, gcmd, sensor, audit):
++        target = audit.target
++        reactor = self.printer.get_reactor()
++        self_started = False
++        try:
++            sensor.start_raw_audit(audit)
++            self_started = True
++            while not audit.done:
++                now = reactor.monotonic()
++                if now >= audit.deadline:
++                    audit.fail("capture deadline exceeded")
++                    break
++                audit.guard()
++                reactor.pause(min(now + .025, audit.deadline))
++        except Exception as exc:
++            audit.fail(str(exc))
++        finally:
++            if self_started:
++                if not audit.done:
++                    audit.fail("capture cancelled")
++                # Callback removes itself; wait for normal stream stop/ACK.
++                end = reactor.monotonic() + 1.
++                try:
++                    while sensor._raw_audit is audit and reactor.monotonic() < end:
++                        reactor.pause(min(reactor.monotonic() + .025, end))
++                except BaseException:
++                    if isinstance(audit, EddyElectricalAudit):
++                        sensor.get_mcu().eddy_r2_fault("R2.3 cleanup wait interrupted")
++                    raise
++                if sensor._raw_audit is audit or sensor.batch_bulk.is_started:
++                    audit.fail("stream stop not confirmed; HOLD until controlled restart")
++                    if isinstance(audit, EddyElectricalAudit):
++                        sensor.get_mcu().eddy_r2_fault("R2.3 stream cleanup timeout")
++            if sensor._raw_audit is audit:
++                gcmd.respond_info("HOLD: raw audit stream stop not confirmed; controlled restart required")
++            gcmd.respond_info(audit.report())
++        if audit.failure or audit.count != target or not self_started:
++            raise gcmd.error("EDDY_RAW_AUDIT incomplete/refused; see diagnostic report")
++
+@@ -50,0 +150,83 @@
++        sample_target = gcmd.get_int("SAMPLES", 100, minval=1, maxval=5000)
++        timeout = gcmd.get_float("TIMEOUT", 3., above=0.)
++        probe = self.printer.lookup_object(self.probe_name)
++        gcmd.respond_info("EDDY_ACQUIRE_Z_RANGE: diagnostic mode; NO MOTOR MOVEMENT")
++        freqs, report, span = self._collect_fresh(gcmd, probe, sample_target, timeout)
++        avg = sum(freqs) / len(freqs)
++        std = math.sqrt(sum((v - avg)**2 for v in freqs) / len(freqs))
++        gcmd.respond_info(
++            "EDDY_ACQUIRE_Z_RANGE: samples=%d/%d span=%.6fs min=%.3f "
++            "max=%.3f avg=%.3f stddev=%.3f\n%s\nMOTOR MOVEMENT: NONE"
++            % (len(freqs), sample_target, span, min(freqs), max(freqs), avg,
++               std, report))
++
++    def _collect_fresh(self, gcmd, probe, sample_target, timeout):
++        reactor = self.printer.get_reactor()
++        mcu = probe.sensor_helper.get_mcu()
++        mcu.require_eddy_transport()
++        probe.calibration.require_fresh_temperature(mcu)
++        start = reactor.monotonic()
++        floor = mcu.estimated_print_time(start)
++        if not math.isfinite(floor):
++            raise gcmd.error("Eddy sampling refused: invalid clock mapping")
++        deadline = start + timeout
++        window = EddyVerifiedWindow(floor)
++        samples = []
++        stopped = [False]
++
++        def handle_batch(msg):
++            if stopped[0]:
++                return False
++            now = reactor.monotonic()
++            if now > deadline:
++                window.failure = "sample deadline exceeded: " + window.report
++                return False
++            fresh = window.consume(msg, mcu.estimated_print_time(now))
++            if window.failure:
++                return False
++            # Validate the entire batch before selecting the requested count.
++            samples.extend(fresh[:sample_target-len(samples)])
++            return len(samples) < sample_target
++
++        try:
++            probe.add_client(handle_batch)
++            while len(samples) < sample_target and not window.failure:
++                mcu.require_eddy_transport()
++                now = reactor.monotonic()
++                if now >= deadline:
++                    break
++                reactor.pause(min(now + .01, deadline))
++            mcu.require_eddy_transport()
++            probe.calibration.require_fresh_temperature(mcu)
++            if window.failure:
++                raise gcmd.error("Eddy sampling refused: " + window.failure)
++            if len(samples) != sample_target:
++                raise gcmd.error("Eddy sampling refused: incomplete fresh set %d/%d; %s"
++                                 % (len(samples), sample_target, window.report))
++            now = reactor.monotonic()
++            if now > deadline:
++                raise gcmd.error("Eddy sampling refused: sample deadline exceeded; " + window.report)
++            current = mcu.estimated_print_time(now)
++            try:
++                window.require(current)
++            except ValueError as exc:
++                raise gcmd.error("Eddy sampling refused: " + str(exc))
++            if samples[-1][0] < current - .5:
++                raise gcmd.error("Eddy sampling refused: selected samples stale; " + window.report)
++            return [s[1] for s in samples], window.report, samples[-1][0]-samples[0][0]
++        finally:
++            stopped[0] = True
++
++    def _fresh_frequency(self, gcmd, probe, sample_target, timeout, worst_case=False):
++        freqs, report, span = self._collect_fresh(gcmd, probe, sample_target, timeout)
++        gcmd.respond_info("Eddy verified window: %s span=%.6fs" % (report, span))
++        return max(freqs) if worst_case else sum(freqs) / len(freqs)
++
++    def cmd_EDDY_HOME_STATUS(self, gcmd):
++        probe = self.printer.lookup_object(self.probe_name)
++
++        calibration = probe.calibration
++        z_offset = probe.get_offsets()[2]
++        calibration.require_fresh_temperature(probe.sensor_helper.get_mcu())
++        trigger_freq = calibration.height_to_freq(z_offset)
++
+@@ -52 +234 @@
+-            "SAMPLES", 100, minval=1, maxval=5000
++            "SAMPLES", 250, minval=25, maxval=1000
+@@ -58,212 +240 @@
+-        probe = self.printer.lookup_object(self.probe_name)
+-        reactor = self.printer.get_reactor()
+-
+-        state = {
+-            "done": False,
+-            "stop": False,
+-            "freqs": [],
+-            "times": [],
+-            "batches": 0,
+-            "errors": 0,
+-            "overflows": 0,
+-        }
+-
+-        def handle_batch(msg):
+-            # Returning False tells BatchBulkHelper to unsubscribe us.
+-            if state["stop"]:
+-                return False
+-
+-            if not isinstance(msg, dict):
+-                return True
+-
+-            state["batches"] += 1
+-            state["errors"] = msg.get("errors", state["errors"])
+-            state["overflows"] = msg.get(
+-                "overflows", state["overflows"]
+-            )
+-
+-            data = msg.get("data", ())
+-            if not data:
+-                return True
+-
+-            remaining = sample_target - len(state["freqs"])
+-
+-            for sample in data[:remaining]:
+-                if len(sample) < 2:
+-                    continue
+-
+-                sample_time = sample[0]
+-                frequency = sample[1]
+-
+-                try:
+-                    frequency = float(frequency)
+-                    sample_time = float(sample_time)
+-                except (TypeError, ValueError):
+-                    continue
+-
+-                if not math.isfinite(frequency):
+-                    continue
+-
+-                state["times"].append(sample_time)
+-                state["freqs"].append(frequency)
+-
+-            if len(state["freqs"]) >= sample_target:
+-                state["done"] = True
+-                return False
+-
+-            return True
+-
+-        gcmd.respond_info(
+-            "EDDY_ACQUIRE_Z_RANGE: diagnostic mode\n"
+-            "NO MOTOR MOVEMENT WILL OCCUR\n"
+-            "probe=%s samples=%d timeout=%.3fs"
+-            % (self.probe_name, sample_target, timeout)
+-        )
+-
+-        probe.add_client(handle_batch)
+-
+-        start_time = reactor.monotonic()
+-        deadline = start_time + timeout
+-
+-        while not state["done"]:
+-            now = reactor.monotonic()
+-
+-            if now >= deadline:
+-                break
+-
+-            reactor.pause(min(now + 0.010, deadline))
+-
+-        if not state["done"]:
+-            # Cause our callback to return False on the next batch update,
+-            # allowing BatchBulkHelper to remove it normally.
+-            state["stop"] = True
+-
+-            # Give the bulk helper sufficient reactor time to run another
+-            # update and process the unsubscribe request.
+-            now = reactor.monotonic()
+-            reactor.pause(now + 0.250)
+-
+-        freqs = state["freqs"]
+-
+-        if not freqs:
+-            raise gcmd.error(
+-                "EDDY_ACQUIRE_Z_RANGE: timed out without receiving "
+-                "valid Eddy frequency samples"
+-            )
+-
+-        count = len(freqs)
+-        freq_min = min(freqs)
+-        freq_max = max(freqs)
+-        freq_avg = sum(freqs) / float(count)
+-
+-        variance = sum(
+-            (freq - freq_avg) ** 2 for freq in freqs
+-        ) / float(count)
+-        freq_stddev = math.sqrt(variance)
+-
+-        sample_span = 0.0
+-        if len(state["times"]) >= 2:
+-            sample_span = (
+-                state["times"][-1] - state["times"][0]
+-            )
+-
+-        result = (
+-            "EDDY_ACQUIRE_Z_RANGE diagnostic result:\n"
+-            "  probe: %s\n"
+-            "  samples: %d / %d\n"
+-            "  batches: %d\n"
+-            "  sample time span: %.6f s\n"
+-            "  frequency min: %.3f\n"
+-            "  frequency max: %.3f\n"
+-            "  frequency avg: %.3f\n"
+-            "  frequency span: %.3f\n"
+-            "  frequency stddev: %.3f\n"
+-            "  sensor errors: %s\n"
+-            "  sensor overflows: %s\n"
+-            "  MOTOR MOVEMENT: NONE"
+-            % (
+-                self.probe_name,
+-                count,
+-                sample_target,
+-                state["batches"],
+-                sample_span,
+-                freq_min,
+-                freq_max,
+-                freq_avg,
+-                freq_max - freq_min,
+-                freq_stddev,
+-                state["errors"],
+-                state["overflows"],
+-            )
+-        )
+-
+-        gcmd.respond_info(result)
+-
+-    def cmd_EDDY_HOME_STATUS(self, gcmd):
+-        probe = self.printer.lookup_object(self.probe_name)
+-
+-        calibration = probe.calibration
+-        z_offset = probe.get_offsets()[2]
+-        trigger_freq = calibration.height_to_freq(z_offset)
+-
+-        sample_target = gcmd.get_int(
+-            "SAMPLES", 250, minval=25, maxval=1000
+-        )
+-        timeout = gcmd.get_float(
+-            "TIMEOUT", 3.0, above=0.0
+-        )
+-
+-        reactor = self.printer.get_reactor()
+-
+-        state = {
+-            "done": False,
+-            "stop": False,
+-            "freqs": [],
+-        }
+-
+-        def handle_batch(msg):
+-            if state["stop"]:
+-                return False
+-
+-            data = msg.get("data", ())
+-            remaining = sample_target - len(state["freqs"])
+-
+-            for sample in data[:remaining]:
+-                if len(sample) < 2:
+-                    continue
+-                try:
+-                    freq = float(sample[1])
+-                except (TypeError, ValueError):
+-                    continue
+-                if math.isfinite(freq):
+-                    state["freqs"].append(freq)
+-
+-            if len(state["freqs"]) >= sample_target:
+-                state["done"] = True
+-                return False
+-
+-            return True
+-
+-        probe.add_client(handle_batch)
+-
+-        deadline = reactor.monotonic() + timeout
+-
+-        while not state["done"]:
+-            now = reactor.monotonic()
+-            if now >= deadline:
+-                break
+-            reactor.pause(min(now + 0.010, deadline))
+-
+-        if not state["done"]:
+-            state["stop"] = True
+-            now = reactor.monotonic()
+-            reactor.pause(now + 0.250)
+-
+-        if not state["freqs"]:
+-            raise gcmd.error(
+-                "EDDY_HOME_STATUS: no valid Eddy samples received"
+-            )
+-
+-        freq_avg = (
+-            sum(state["freqs"]) / float(len(state["freqs"]))
+-        )
++        freq_avg = self._fresh_frequency(gcmd, probe, sample_target, timeout)
+@@ -302 +273 @@
+-                len(state["freqs"]),
++                sample_target,
+@@ -349,0 +321 @@
++        calibration.require_fresh_temperature(probe.sensor_helper.get_mcu())
+@@ -358,83 +330 @@
+-            state = {
+-                "done": False,
+-                "stop": False,
+-                "freqs": [],
+-                "errors": 0,
+-                "overflows": 0,
+-            }
+-
+-            def handle_batch(msg):
+-                if state["stop"]:
+-                    return False
+-
+-                if not isinstance(msg, dict):
+-                    return True
+-
+-                state["errors"] = msg.get(
+-                    "errors", state["errors"]
+-                )
+-                state["overflows"] = msg.get(
+-                    "overflows", state["overflows"]
+-                )
+-
+-                data = msg.get("data", ())
+-                remaining = sample_target - len(state["freqs"])
+-
+-                for sample in data[:remaining]:
+-                    if len(sample) < 2:
+-                        continue
+-
+-                    try:
+-                        freq = float(sample[1])
+-                    except (TypeError, ValueError):
+-                        continue
+-
+-                    if math.isfinite(freq):
+-                        state["freqs"].append(freq)
+-
+-                if len(state["freqs"]) >= sample_target:
+-                    state["done"] = True
+-                    return False
+-
+-                return True
+-
+-            probe.add_client(handle_batch)
+-
+-            deadline = reactor.monotonic() + timeout
+-
+-            while not state["done"]:
+-                now = reactor.monotonic()
+-
+-                if now >= deadline:
+-                    break
+-
+-                reactor.pause(min(now + 0.010, deadline))
+-
+-            if not state["done"]:
+-                state["stop"] = True
+-                now = reactor.monotonic()
+-                reactor.pause(now + 0.250)
+-
+-            if not state["freqs"]:
+-                raise gcmd.error(
+-                    "EDDY_PREHOME_CLEAR: no valid Eddy samples"
+-                )
+-
+-            if state["errors"]:
+-                raise gcmd.error(
+-                    "EDDY_PREHOME_CLEAR: Eddy sensor errors=%s"
+-                    % (state["errors"],)
+-                )
+-
+-            if state["overflows"]:
+-                raise gcmd.error(
+-                    "EDDY_PREHOME_CLEAR: Eddy overflows=%s"
+-                    % (state["overflows"],)
+-                )
+-
+-            freq_avg = (
+-                sum(state["freqs"])
+-                / float(len(state["freqs"]))
+-            )
+-
+-            return freq_avg
++            return self._fresh_frequency(gcmd, probe, sample_target, timeout)
+@@ -459,0 +350 @@
++            probe.sensor_helper.get_mcu().require_eddy_transport()
+@@ -538,0 +430 @@
++            probe.sensor_helper.get_mcu().require_eddy_transport()
+@@ -655,0 +548 @@
++        probe.sensor_helper.get_mcu().require_eddy_transport()
+@@ -686,0 +580,3 @@
++        probe = self.printer.lookup_object(self.probe_name)
++        probe.sensor_helper.get_mcu().require_eddy_transport()
++        self._fresh_frequency(gcmd, probe, 25, 3.)
+--- a/extras/homing.py
++++ b/extras/homing.py
+@@ -69,0 +70,24 @@
++        # Only the audited Eddy wrapper opts in. All other endstops retain
++        # their original Creality semantics.
++        eddy = [es for es, name in self.endstops
++                if getattr(es, "_eddy_r2_endstop", False) is True]
++        if not eddy:
++            return self._homing_move(movepos, speed, probe_pos,
++                                     triggered, check_triggered)
++        try:
++            for es in eddy:
++                es.eddy_r2_validate_home()
++            result = self._homing_move(movepos, speed, probe_pos,
++                                       triggered, check_triggered)
++            if self.check_no_movement() is not None:
++                raise self.printer.command_error("Eddy trigger before verified movement")
++            return result
++        except Exception as exc:
++            logging.exception("Eddy R2.4 homing move failed before containment")
++            # home_rails may already have assigned a synthetic homed position.
++            # Do not permit subsequent motion on an unverified Z reference.
++            for es in eddy:
++                es.get_mcu().eddy_r2_fault("Eddy homing failed: %s" % (exc,))
++            raise
++    def _homing_move(self, movepos, speed, probe_pos=False,
++                     triggered=True, check_triggered=True):
+@@ -166,0 +191,3 @@
++                if any(getattr(es, "_eddy_r2_endstop", False) is True
++                       for es, name in self.endstops):
++                    raise self.printer.command_error(error)
+@@ -205,0 +233,12 @@
++        eddy = [es for rail in rails for es, name in rail.get_endstops()
++                if getattr(es, "_eddy_r2_endstop", False) is True]
++        if not eddy:
++            return self._home_rails(rails, forcepos, movepos)
++        try:
++            return self._home_rails(rails, forcepos, movepos)
++        except Exception as exc:
++            logging.exception("Eddy R2.4 home rails failed before containment")
++            for es in eddy:
++                es.get_mcu().eddy_r2_fault("Eddy Z reference not verified: %s" % (exc,))
++            raise
++    def _home_rails(self, rails, forcepos, movepos):
+@@ -308,0 +348,2 @@
++            if getattr(mcu_probe, "_eddy_r2_endstop", False) is True:
++                raise
+@@ -313,0 +355,3 @@
++            if getattr(mcu_probe, "_eddy_r2_endstop", False) is True:
++                mcu_probe.get_mcu().eddy_r2_fault("Eddy probe triggered before movement")
++                raise self.printer.command_error("Eddy probe triggered before movement")
+--- a/extras/tmc.py
++++ b/extras/tmc.py
+@@ -173,0 +174,2 @@
++        if self.printer.is_shutdown():
++            return self.printer.get_reactor().NEVER
+@@ -308,0 +311,3 @@
++        if self.printer.is_shutdown():
++            self.mcu_phase_offset = None
++            return
+@@ -330,0 +336,2 @@
++        if self.printer.is_shutdown():
++            return
+--- a/extras/tmc_uart.py
++++ b/extras/tmc_uart.py
+@@ -177,0 +178,3 @@
++        if not isinstance(params, dict) or 'read' not in params:
++            raise self.mcu.get_printer().command_error(
++                "TMC UART read failed: no response for oid=%s reg=%s" % (self.oid, reg))
+@@ -186 +189,4 @@
+-        self.tmcuart_send_cmd.send([self.oid, msg, 0], minclock=minclock)
++        params = self.tmcuart_send_cmd.send([self.oid, msg, 0], minclock=minclock)
++        if not isinstance(params, dict):
++            raise self.mcu.get_printer().command_error(
++                "TMC UART write failed: no response for oid=%s reg=%s" % (self.oid, reg))
+--- a/extras/upgrade/ldc1612.py
++++ b/extras/upgrade/ldc1612.py
+@@ -6 +6 @@
+-import logging
++import logging, math
+@@ -50,0 +51,3 @@
++        raise gcmd.error("R2.1 qualification HOLD: drive-current recalibration disabled")
++
++    def _unqualified_drive_calibration(self, gcmd):
+@@ -73,0 +77,563 @@
++
++# R2.1: a cumulative counter is not a per-batch error count.
++# Qualify at the producer so no masked error sample can reach any client.
++class EddyBatchQualification:
++    STARTUP_ERROR_SECONDS = .5
++    STARTUP_MAX_ERRORS = 25
++    STARTUP_DEADLINE = 1.5
++    MIN_CLEAN_BATCHES = 3
++    MIN_CLEAN_SAMPLES = 50
++    MIN_CLEAN_SPAN = .15
++    MAX_GAP = .012
++    MAX_AGE = .5
++    MAX_FUTURE = .05
++
++    def __init__(self, epoch, started):
++        self.epoch = epoch
++        self.started = started
++        self.state = "warming"
++        self.reason = "waiting for clean startup batches"
++        self.errors = self.overflows = 0
++        self.error_delta = self.overflow_delta = 0
++        self.clean_batches = self.clean_samples = 0
++        self.first = self.last = None
++        self.discarded = 0
++        self.batch_count = 0
++
++    def fail(self, reason):
++        if self.state != "failed":
++            self.state = "failed"
++            self.reason = reason
++
++    def reset_clean(self):
++        self.clean_batches = self.clean_samples = 0
++        self.first = self.last = None
++
++    def ingest(self, samples, errors, overflows, now, current):
++        self.batch_count += 1
++        count = len(samples)
++        accepted = []
++        if (type(errors) is not int or type(overflows) is not int
++            or errors < 0 or overflows < 0):
++            self.fail("invalid cumulative counters")
++        else:
++            self.error_delta = errors - self.errors
++            self.overflow_delta = overflows - self.overflows
++            self.errors, self.overflows = errors, overflows
++            if self.error_delta < 0 or self.overflow_delta < 0:
++                self.fail("cumulative counter regressed within sensor epoch")
++            elif overflows or self.overflow_delta:
++                # The live firmware meaning of an initial nonzero overflow
++                # is not proven. Reject even during startup.
++                self.fail("sensor overflow (including startup)")
++        if not math.isfinite(now) or not math.isfinite(current) or now < self.started:
++            self.fail("invalid clock mapping")
++        if self.state == "warming" and now - self.started > self.STARTUP_DEADLINE:
++            self.fail("startup qualification deadline exceeded")
++        if self.state != "failed" and self.error_delta:
++            if (self.state == "warming" and
++                now - self.started <= self.STARTUP_ERROR_SECONDS
++                and errors <= self.STARTUP_MAX_ERRORS):
++                self.reset_clean()
++                self.reason = "discarded startup batch containing raw error bits"
++                self.discarded += count
++                return self.report([], count)
++            self.fail("new raw sensor errors outside bounded startup allowance")
++        if self.state != "failed" and count:
++            valid = True
++            last = self.last
++            for sample in samples:
++                try:
++                    ts, freq, z = sample
++                    if (not math.isfinite(ts) or not math.isfinite(freq)
++                        or freq <= 0. or ts < current - self.MAX_AGE
++                        or ts > current + self.MAX_FUTURE
++                        or (last is not None and (ts <= last or ts - last > self.MAX_GAP))):
++                        valid = False
++                        break
++                    last = ts
++                except (TypeError, ValueError):
++                    valid = False
++                    break
++            if not valid:
++                # Timestamp gaps or invalid values are not raw startup
++                # errors. Do not make them invisible via a new baseline.
++                self.fail("invalid, stale, future, duplicate or discontinuous sample")
++            elif self.state == "warming":
++                if self.first is None:
++                    self.first = samples[0][0]
++                self.last = last
++                self.clean_batches += 1
++                self.clean_samples += count
++                if (self.clean_batches >= self.MIN_CLEAN_BATCHES
++                    and self.clean_samples >= self.MIN_CLEAN_SAMPLES
++                    and self.last - self.first >= self.MIN_CLEAN_SPAN):
++                    self.state = "qualified"
++                    self.reason = "clean startup window established; awaiting subsequent batch"
++                    # The entire qualification window is discarded.
++            else:
++                self.last = last
++                self.reason = "clean batch"
++                accepted = samples
++        elif self.state == "qualified" and (
++                self.last is None or current - self.last > self.MAX_AGE):
++            self.fail("no fresh sensor data in qualified session")
++        self.discarded += count - len(accepted)
++        return self.report(accepted, count)
++
++    def report(self, accepted, raw_count):
++        return {"data": accepted, "errors": self.errors,
++                "overflows": self.overflows,
++                "qualification": {"epoch": self.epoch, "state": self.state,
++                    "reason": self.reason, "raw_count": raw_count,
++                    "error_delta": self.error_delta,
++                    "overflow_delta": self.overflow_delta,
++                    "discarded": self.discarded, "batches": self.batch_count,
++                    "clean_batches": self.clean_batches,
++                    "clean_samples": self.clean_samples}}
++
++
++def describe_batch(msg):
++    if not isinstance(msg, dict):
++        return "invalid batch type"
++    q = msg.get("qualification")
++    if not isinstance(q, dict):
++        return "missing qualification metadata"
++    return ("epoch=%s state=%s reason=%s errors=%s overflows=%s "
++            "error_delta=%s overflow_delta=%s raw_count=%s discarded=%s "
++            "batches=%s clean_batches=%s clean_samples=%s" %
++            (q.get("epoch"), q.get("state"), q.get("reason"),
++             msg.get("errors"), msg.get("overflows"), q.get("error_delta"),
++             q.get("overflow_delta"), q.get("raw_count"), q.get("discarded"),
++             q.get("batches"), q.get("clean_batches"), q.get("clean_samples")))
++
++
++class EddyVerifiedWindow:
++    # Request-specific consumer. Producer qualification is necessary but
++    # never sufficient to authorize use of data from an old request.
++    def __init__(self, floor):
++        self.floor = floor
++        self.epoch = self.counters = self.last = None
++        self.failure = None
++        self.report = "no sensor batch received"
++        self.ready = False
++
++    def consume(self, msg, current):
++        if self.failure:
++            return []
++        self.report = describe_batch(msg)
++        try:
++            q = msg["qualification"]
++            epoch = q["epoch"]
++            counters = (msg["errors"], msg["overflows"])
++            state = q["state"]
++            data = msg["data"]
++            if (type(epoch) is not int or epoch < 1 or
++                any(type(v) is not int or v < 0 for v in counters)
++                or not isinstance(data, (list, tuple))
++                or any(type(q[k]) is not int or q[k] < 0
++                       for k in ("error_delta", "overflow_delta"))):
++                raise ValueError("invalid metadata")
++            if self.epoch is not None and epoch != self.epoch:
++                raise ValueError("sensor epoch changed")
++            self.epoch = epoch
++            if state == "failed":
++                raise ValueError("producer rejected batch")
++            if state == "warming":
++                if self.counters is not None or data or counters[1] != 0:
++                    raise ValueError("qualification regressed or unqualified data")
++                return []
++            if state != "qualified" or counters[1] != 0 or q["error_delta"] != 0 or q["overflow_delta"] != 0:
++                raise ValueError("invalid qualified state or new error/overflow")
++            if self.counters is not None and counters != self.counters:
++                raise ValueError("cumulative counter changed after qualification")
++            self.counters = counters
++            if not math.isfinite(current):
++                raise ValueError("invalid clock mapping")
++            fresh = []
++            for sample in data:
++                ts, freq, z = sample
++                if not math.isfinite(ts) or not math.isfinite(freq) or freq <= 0.:
++                    raise ValueError("invalid sample")
++                if ts < self.floor:
++                    continue
++                if (ts < current - .5 or ts > current + .05
++                    or (self.last is not None and
++                        (ts <= self.last or ts - self.last > .012))):
++                    raise ValueError("stale, future, repeated or discontinuous sample")
++                self.last = ts
++                fresh.append(sample)
++            if fresh:
++                self.ready = True
++            return fresh
++        except (KeyError, ValueError, TypeError, IndexError) as exc:
++            self.failure = "%s: %s" % (exc, self.report)
++            return []
++
++    def require(self, current):
++        if self.failure:
++            raise ValueError(self.failure)
++        if (not self.ready or self.last is None or not math.isfinite(current)
++            or self.last < current - .5 or self.last > current + .05):
++            raise ValueError("incomplete or stale fresh window: " + self.report)
++
++
++def raw_error_label(word):
++    # DATA0_MSB top nibble per TI and reported MCU revision 69cf71ec7
++    # sensor_ldc1612.c: copies register bytes directly into bulk data.
++    # No synthetic 0xffff sentinel in that source; binary not attested.
++    flags = word >> 28
++    names = [name for bit, name in ((8, "under_range"), (4, "over_range"),
++                                   (2, "watchdog"), (1, "amplitude"))
++             if flags & bit]
++    return "+".join(names) if names else ("zero_payload" if word == 0 else "none")
++
++
++class EddyRawAudit:
++    """Bounded stationary investigation, never produces probe samples."""
++    MAX_EXAMPLES = 32
++    MAX_BATCH = 1024
++
++    def __init__(self, printer, mcu, target, timeout):
++        if (type(target) is not int or not 250 <= target <= 5000
++            or not math.isfinite(timeout) or not 2. <= timeout <= 30.):
++            raise printer.command_error("raw audit invalid capture bounds")
++        self.printer, self.mcu = printer, mcu
++        self.reactor = printer.get_reactor()
++        self.started = self.reactor.monotonic()
++        self.deadline = self.started + timeout
++        self.target = target
++        self.floor = mcu.estimated_print_time(self.started)
++        if not math.isfinite(self.started) or not math.isfinite(self.floor):
++            raise printer.command_error("raw audit invalid clock mapping")
++        self.count = self.flagged = self.zero = 0
++        self.hist = [0] * 16
++        self.examples = []
++        self.first = self.last = None
++        self.clean_run = self.longest_clean = 0
++        self.bad_run = self.longest_bad = self.isolated = 0
++        self.previous_clean = False
++        self.batches = self.overflows = 0
++        self.failure = None
++        self.done = False
++        self.position = self.guard()
++
++    def guard(self):
++        now = self.reactor.monotonic()
++        if self.printer.is_shutdown():
++            raise self.printer.command_error("raw audit: printer shutdown")
++        obj = self.printer.lookup_object
++        pt, et, empty = obj("toolhead").check_busy(now)
++        status = obj("toolhead").get_status(now)
++        if (not math.isfinite(pt) or not math.isfinite(et) or not empty
++            or et < pt or status["homed_axes"] != ""):
++            raise self.printer.command_error("raw audit requires unhomed stationary toolhead")
++        if (obj("print_stats").get_status(now)["state"] not in
++            ("standby", "complete", "cancelled", "error")
++            or obj("idle_timeout").get_status(now)["state"] not in ("Idle", "Ready")
++            or obj("virtual_sdcard").is_active()):
++            raise self.printer.command_error("raw audit requires idle printer")
++        heaters = obj("heaters")
++        names = heaters.get_status(now)["available_heaters"]
++        if not {"extruder", "heater_bed"}.issubset(names):
++            raise self.printer.command_error("raw audit missing expected heaters")
++        for name in names:
++            h = heaters.lookup_heater(name.split()[-1]).get_status(now)
++            if (h["target"] != 0 or h["power"] != 0
++                or not math.isfinite(h["temperature"]) or h["temperature"] >= 45):
++                raise self.printer.command_error("raw audit requires cold heaters off")
++        pos = tuple(status["position"])
++        if any(not math.isfinite(v) for v in pos):
++            raise self.printer.command_error("raw audit invalid position")
++        if hasattr(self, "position") and pos != self.position:
++            raise self.printer.command_error("raw audit position changed")
++        self.mcu.require_eddy_transport()
++        return pos
++
++    def fail(self, reason):
++        if self.failure is None:
++            self.failure = str(reason)
++        self.done = True
++
++    def observe(self, samples, overflows, now, current):
++        if self.done:
++            return
++        self.batches += 1
++        self.overflows = overflows
++        if type(overflows) is not int or overflows != 0:
++            self.fail("overflow or invalid overflow count")
++            return
++        if not math.isfinite(now) or now > self.deadline:
++            self.fail("capture deadline exceeded")
++            return
++        if not math.isfinite(current) or not math.isfinite(self.floor):
++            self.fail("invalid clock mapping")
++            return
++        if len(samples) > self.MAX_BATCH:
++            self.fail("oversize batch")
++            return
++        for ts, word in samples:
++            if (type(word) is not int or not 0 <= word <= 0xffffffff
++                or not math.isfinite(ts) or ts < current - .5
++                or ts > current + .05):
++                self.fail("invalid raw word or stale/future timestamp")
++                return
++            # No samples predating this request count toward statistics.
++            if ts < self.floor:
++                continue
++            if self.last is not None and (ts <= self.last or ts-self.last > .012):
++                self.fail("duplicate or discontinuous raw timestamps")
++                return
++            if self.first is None:
++                self.first = ts
++            self.last = ts
++            flags = word >> 28
++            self.hist[flags] += 1
++            self.count += 1
++            if flags:
++                self.flagged += 1
++            if not word & 0x0fffffff:
++                self.zero += 1
++            bad = bool(flags or not word & 0x0fffffff)
++            if bad:
++                self.bad_run += 1
++                self.longest_bad = max(self.longest_bad, self.bad_run)
++                self.clean_run = 0
++                if len(self.examples) < self.MAX_EXAMPLES:
++                    self.examples.append((self.count, ts-self.first, word, raw_error_label(word)))
++            else:
++                if self.bad_run == 1 and self.previous_clean:
++                    self.isolated += 1
++                self.bad_run = 0
++                self.previous_clean = True
++                self.clean_run += 1
++                self.longest_clean = max(self.longest_clean, self.clean_run)
++            if self.count >= self.target:
++                self.done = True
++                break
++
++    def report(self):
++        span = 0. if self.first is None else self.last-self.first
++        bins = ",".join("%x:%d" % (i,n) for i,n in enumerate(self.hist) if n)
++        return ("R2.2 RAW AUDIT ONLY; NOT HOMING QUALIFICATION\n"
++                "observed=%d/%d flagged=%d zero_payload=%d overflows=%s "
++                "batches=%d span=%.6f longest_clean=%d longest_invalid=%d "
++                "isolated_bracketed=%d nibble_histogram=%s failure=%s\n%s"
++                % (self.count, self.target, self.flagged, self.zero, self.overflows,
++                   self.batches, span, self.longest_clean, self.longest_bad,
++                   self.isolated, bins, self.failure or "none",
++                   "\n".join("sample=%d t=%.6f raw=0x%08x classification=%s" % e
++                             for e in self.examples)))
++
++
++class EddyElectricalAudit(EddyRawAudit):
++    """Exclusive electrical diagnostics; no values are usable for probing."""
++    REGISTERS = (REG_MANUFACTURER_ID, REG_DEVICE_ID, REG_RCOUNT0,
++                 REG_OFFSET0, REG_SETTLECOUNT0, REG_CLOCK_DIVIDERS0,
++                 REG_ERROR_CONFIG, REG_MUX_CONFIG, REG_CONFIG,
++                 REG_DRIVE_CURRENT0)
++    FIRMWARE = "v0.12.0-425-g69cf71ec7"
++
++    def __init__(self, printer, sensor, target, timeout, candidate=False):
++        self.sensor = sensor
++        self.candidate = candidate
++        self.snapshot = None
++        self.restore_needed = False
++        self.restored = False
++        self.temps = []
++        self.candidates = []
++        self.next_candidate = 0.
++        self.freq_n = 0
++        self.freq_mean = self.freq_m2 = 0.
++        self.freq_min = self.freq_max = None
++        super().__init__(printer, sensor.get_mcu(), target, timeout)
++
++    def guard(self):
++        pos = super().guard()
++        now = self.reactor.monotonic()
++        if now > self.deadline:
++            raise self.printer.command_error("R2.3 diagnostic deadline exceeded")
++        if self.mcu.get_status(now).get("mcu_version") != self.FIRMWARE:
++            raise self.printer.command_error("R2.3 unexpected Eddy firmware identity")
++        tp = self.printer.lookup_object("temperature_probe " + self.sensor.name)
++        st = tp.get_status(now)
++        temp, stamp = st["temperature"], tp.last_temp_read_time
++        current = self.mcu.estimated_print_time(now)
++        if (st["in_calibration"] or not st["compensation_enabled"]
++            or not all(math.isfinite(v) for v in (temp, stamp, current))
++            or stamp <= 0. or not -.25 <= current - stamp <= 2.
++            or not 0. <= temp < 70.):
++            raise self.printer.command_error("R2.3 invalid/stale Eddy temperature or calibration state")
++        # Keep bounded, time-correlated observations once per new ADC update.
++        if not self.temps or stamp > self.temps[-1][0]:
++            if len(self.temps) >= 512:
++                raise self.printer.command_error("R2.3 temperature observation bound")
++            self.temps.append((stamp, temp, self.count, self.flagged, self.zero))
++        elif stamp < self.temps[-1][0]:
++            raise self.printer.command_error("R2.3 temperature timestamp regressed")
++        return pos
++
++    def require_native_disarmed(self):
++        self.mcu.require_eddy_transport()
++        state = self.sensor.query_ldc1612_home_state_cmd.send([self.sensor.oid])
++        if type(state.get("homing")) is not int or state["homing"] != 0:
++            raise self.printer.command_error("R2.3 native Eddy home is armed or unknown")
++        self.mcu.require_eddy_transport()
++
++    def read_registers(self):
++        self.guard()
++        self.require_native_disarmed()
++        out = {}
++        for reg in self.REGISTERS:
++            self.guard()
++            val = self.sensor.read_reg(reg)
++            if type(val) is not int or not 0 <= val <= 0xffff:
++                raise self.printer.command_error("R2.3 invalid register response")
++            out[reg] = val
++        self.guard()
++        if (out[REG_MANUFACTURER_ID], out[REG_DEVICE_ID]) != (
++                LDC1612_MANUF_ID, LDC1612_DEV_ID):
++            raise self.printer.command_error("R2.3 unexpected LDC identity")
++        return out
++
++    def write_config(self, value):
++        # Only CONFIG; never write STATUS, DATAx or high-current drive.
++        # Synchronous transport ACK plus actual register readback.
++        self.mcu.require_eddy_transport()
++        self.sensor.i2c.i2c_write_wait_ack(
++            [REG_CONFIG, (value >> 8) & 255, value & 255])
++        if self.sensor.read_reg(REG_CONFIG) != value:
++            raise self.printer.command_error("R2.3 CONFIG readback mismatch")
++        self.mcu.require_eddy_transport()
++
++    def prepare(self):
++        self.snapshot = self.read_registers()
++        if not self.candidate:
++            return
++        config = self.snapshot[REG_CONFIG]
++        drive = self.snapshot[REG_DRIVE_CURRENT0]
++        # The exact installed normal startup configuration is required.
++        expected = {REG_RCOUNT0: int(LDC1612_FREQ /
++                        (16. * (self.sensor.data_rate - 4)) + .5),
++                    REG_OFFSET0: 0,
++                    REG_SETTLECOUNT0: int(SETTLETIME * LDC1612_FREQ / 16. + .5),
++                    REG_CLOCK_DIVIDERS0: 0x1001,
++                    REG_ERROR_CONFIG: 0xf801,
++                    REG_MUX_CONFIG: 0x0208 | DEGLITCH}
++        if (config != 0x1601 or drive & 0xf800 !=
++                self.sensor.dccal.get_drive_current() << 11 or
++                any(self.snapshot[k] != v for k, v in expected.items())):
++            raise self.printer.command_error("R2.3 unexpected programmed baseline registers")
++        # Enter sleep (bit 13=1 per TI register table), disable override
++        # and auto-amplitude-disable, then activate. Preserve all other bits.
++        self.restore_needed = True  # before first potentially effective write
++        self.write_config(config | 0x2000)
++        self.guard()
++        self.write_config((config | 0x2000) & ~0x1400)
++        self.guard()
++        self.write_config(config & ~0x1400)
++        self.guard()
++        # Do not use pre-transition conversions. Require a fresh raw stream.
++        self.floor = self.mcu.estimated_print_time(self.reactor.monotonic())
++
++    def observe(self, samples, overflows, now, current):
++        # Calculate statistics solely for valid words actually selected by
++        # the raw audit. Never send frequency or height to any consumer.
++        prior_count = self.count
++        super().observe(samples, overflows, now, current)
++        if not self.failure:
++            selected = [word for ts, word in samples if ts >= self.floor]
++            for word in selected[:self.count-prior_count]:
++                if word >> 28 or not word & 0x0fffffff:
++                    continue
++                freq = word * (float(LDC1612_FREQ) / (1<<28))
++                self.freq_n += 1
++                delta = freq - self.freq_mean
++                self.freq_mean += delta / self.freq_n
++                self.freq_m2 += delta * (freq - self.freq_mean)
++                self.freq_min = freq if self.freq_min is None else min(self.freq_min, freq)
++                self.freq_max = freq if self.freq_max is None else max(self.freq_max, freq)
++        if self.candidate and not self.failure and self.count >= 125 and now >= self.next_candidate:
++            self.guard()
++            if self.sensor.read_reg(REG_CONFIG) != 0x0201:
++                self.fail("automatic CONFIG changed")
++                return
++            v = self.sensor.read_reg(REG_DRIVE_CURRENT0)
++            if type(v) is not int or not 0 <= v <= 0xffff:
++                self.fail("invalid drive-current register response")
++                return
++            if v & 0xf800 != self.snapshot[REG_DRIVE_CURRENT0] & 0xf800:
++                self.fail("programmed drive current changed")
++                return
++            self.candidates.append((self.count, (v >> 6) & 31))
++            self.next_candidate = now + .2
++
++    def restore(self):
++        if not self.restore_needed:
++            return
++        # Cleanup deliberately does not depend on temperature, position, or
++        # normal diagnostic guard. Transport must still be verified.
++        cfg = self.snapshot[REG_CONFIG]
++        self.mcu.require_eddy_transport()
++        current = self.sensor.read_reg(REG_CONFIG)
++        if current not in (cfg, cfg | 0x2000, cfg & ~0x1400,
++                           (cfg | 0x2000) & ~0x1400):
++            raise self.printer.command_error("R2.3 unexpected CONFIG; restoration unconfirmed")
++        self.write_config(current | 0x2000)
++        self.write_config(cfg | 0x2000)
++        self.write_config(cfg)
++        self.mcu.require_eddy_transport()
++        # IDRIVE is writable; INIT_IDRIVE is read-only and may change.
++        if (self.sensor.read_reg(REG_DRIVE_CURRENT0) & 0xf800
++                != self.snapshot[REG_DRIVE_CURRENT0] & 0xf800):
++            raise self.printer.command_error("R2.3 IDRIVE restoration unconfirmed")
++        for reg, val in self.snapshot.items():
++            if reg != REG_DRIVE_CURRENT0 and self.sensor.read_reg(reg) != val:
++                raise self.printer.command_error("R2.3 baseline register restoration unconfirmed")
++        self.mcu.require_eddy_transport()
++        self.require_native_disarmed()
++        self.restore_needed = False
++        self.restored = True
++
++    def report(self):
++        # Correlation, not compensation or proof of temperature causation.
++        lines = [super().report().replace("R2.2 RAW", "R2.3 RAW")]
++        if self.snapshot:
++            lines.append("active_registers=" + " ".join(
++                "%02x:%04x" % kv for kv in sorted(self.snapshot.items())))
++        if self.freq_n:
++            lines.append("clean_raw_frequency_hz n=%d mean=%.3f stddev=%.3f min=%.3f max=%.3f"
++                         % (self.freq_n, self.freq_mean,
++                            math.sqrt(max(0., self.freq_m2 / self.freq_n)),
++                            self.freq_min, self.freq_max))
++        if self.temps:
++            vals = [v[1] for v in self.temps]
++            lines.append("temperature start=%.3f end=%.3f min=%.3f max=%.3f readings=%d"
++                         % (vals[0], vals[-1], min(vals), max(vals), len(vals)))
++            # Every unique temperature callback, with cumulative raw counters.
++            lines.extend("temp_print_time=%.6f temp=%.3f samples=%d flags=%d zero=%d" % row
++                         for row in self.temps)
++        clean = (not self.failure and self.count == self.target and
++                 self.flagged == 0 and self.zero == 0 and self.overflows == 0
++                 and len(self.temps) >= 2)
++        if self.candidate:
++            values = [v for _, v in self.candidates]
++            good = clean and self.restored and len(values) >= 3 and len(set(values)) == 1 and 0 < values[0] < 31
++            lines.append("candidate_reads=%s restoration=%s" %
++                         (self.candidates, "VERIFIED" if self.restored else "UNCONFIRMED"))
++            lines.append("candidate=%s (diagnostic only; never saved)" %
++                         (str(values[0]) if good else "HOLD"))
++        else:
++            lines.append("stationary_electrical_window=%s (NOT homing qualification)" %
++                         ("CLEAN" if clean else "HOLD"))
++        return "\n".join(lines)
++
++    def qualified(self):
++        clean = (not self.failure and self.count == self.target and
++                 not self.flagged and not self.zero and not self.overflows
++                 and len(self.temps) >= 2)
++        return clean and (not self.candidate or
++            (self.restored and len(self.candidates) >= 3 and
++             len(set(v for _, v in self.candidates)) == 1 and
++             0 < self.candidates[0][1] < 31))
++
+@@ -107,0 +674,3 @@
++        self._eddy_epoch = 0
++        self._eddy_qualification = None
++        self._raw_audit = None
+@@ -114,2 +683,3 @@
+-        self.batch_bulk.add_mux_endpoint("ldc1612/dump_ldc1612", "sensor",
+-                                         self.name, {'header': hdr})
++        self.batch_bulk.webhooks_start_resp = {'header': hdr}
++        self.printer.lookup_object('webhooks').register_mux_endpoint(
++            "ldc1612/dump_ldc1612", "sensor", self.name, self._add_api_client)
+@@ -138,0 +709,2 @@
++        if self._raw_audit is not None:
++            raise self.printer.command_error("Eddy raw audit active; probe use refused")
+@@ -139,0 +712,26 @@
++
++    def _add_api_client(self, web_request):
++        if self._raw_audit is not None:
++            raise self.printer.command_error("Eddy raw audit active; bulk API refused")
++        self.batch_bulk._add_api_client(web_request)
++
++    def start_raw_audit(self, audit):
++        if self._raw_audit is not None or self.batch_bulk.is_started or self.batch_bulk.client_cbs:
++            raise self.printer.command_error("Eddy raw audit requires exclusive new stream")
++        audit.guard()
++        self._raw_audit = audit
++        # Marked before start; if initialization fails retain HOLD until restart.
++        try:
++            self.batch_bulk.add_client(lambda msg: not audit.done)
++        except BaseException:
++            if isinstance(audit, EddyElectricalAudit):
++                # Start may have taken effect even if its response was lost.
++                # Try stop+restore; keep latch and require restart regardless.
++                try:
++                    self.query_ldc1612_cmd.send_wait_ack([self.oid, 0])
++                    audit.restore()
++                except Exception:
++                    logging.exception("R2.3 initialization cleanup unconfirmed")
++                self.mcu.eddy_r2_fault("R2.3 electrical diagnostic start failed")
++            raise
++
+@@ -142,0 +741,2 @@
++        if self._raw_audit is not None:
++            raise self.printer.command_error("Eddy raw audit active; native home refused")
+@@ -161,0 +762,5 @@
++                if self.last_error_count <= 32:
++                    logging.info("K1_EDDY_R2.2 RAW_FLAG epoch=%d word=0x%08x "
++                                 "nibble=0x%x class=%s time=%.6f",
++                                 self._eddy_epoch, val, val >> 28,
++                                 raw_error_label(val), ptime)
+@@ -185,0 +791,3 @@
++        audit = self._raw_audit
++        if isinstance(audit, EddyElectricalAudit):
++            audit.prepare()
+@@ -192,0 +801,3 @@
++        self._eddy_epoch += 1
++        self._eddy_qualification = EddyBatchQualification(
++            self._eddy_epoch, self.printer.get_reactor().monotonic())
+@@ -195,2 +806,14 @@
+-        self.query_ldc1612_cmd.send_wait_ack([self.oid, 0])
+-        self.ffreader.note_end()
++        audit = self._raw_audit
++        try:
++            self.query_ldc1612_cmd.send_wait_ack([self.oid, 0])
++            if isinstance(audit, EddyElectricalAudit):
++                audit.restore()
++            self.ffreader.note_end()
++        except Exception as exc:
++            if isinstance(audit, EddyElectricalAudit):
++                audit.fail("stop/restoration unconfirmed: " + str(exc))
++                self.mcu.eddy_r2_fault("R2.3 diagnostic restoration or stop unconfirmed")
++                raise self.printer.command_error(str(exc))
++            raise
++        self._eddy_qualification = None
++        self._raw_audit = None
+@@ -199,8 +822,38 @@
+-        samples = self.ffreader.pull_samples()
+-        self._convert_samples(samples)
+-        if not samples:
+-            return {}
+-        if self.calibration is not None:
+-            self.calibration.apply_calibration(samples)
+-        return {'data': samples, 'errors': self.last_error_count,
+-                'overflows': self.ffreader.get_last_overflows()}
++        q = self._eddy_qualification
++        previous = q.state
++        audit = self._raw_audit
++        if audit is not None:
++            # Disjoint diagnostic path. Never expose even clean raw values
++            # to this or any other normal measurement client.
++            q.fail("stationary raw audit; no qualified data")
++            try:
++                if len(self.batch_bulk.client_cbs) != 1:
++                    audit.fail("another bulk subscriber joined")
++                if not audit.done:
++                    audit.guard()
++                    raw = self.ffreader.pull_samples()
++                    now = self.printer.get_reactor().monotonic()
++                    audit.guard()
++                    audit.observe(raw, self.ffreader.get_last_overflows(),
++                                  now, self.mcu.estimated_print_time(now))
++            except Exception as exc:
++                audit.fail("raw acquisition/guard failed: " + str(exc))
++                logging.exception("K1_EDDY_R2.2 audit failed")
++            return q.report([], 0)
++        try:
++            self.mcu.require_eddy_transport()
++            samples = self.ffreader.pull_samples()
++            self._convert_samples(samples)
++            now = self.printer.get_reactor().monotonic()
++            current = self.mcu.estimated_print_time(now)
++            msg = q.ingest(samples, self.last_error_count,
++                           self.ffreader.get_last_overflows(), now, current)
++            if msg["data"] and self.calibration is not None:
++                self.calibration.require_fresh_temperature(self.mcu)
++                self.calibration.apply_calibration(msg["data"])
++        except self.printer.command_error as exc:
++            q.fail("sensor query or temperature guard failed: " + str(exc))
++            msg = q.report([], 0)
++        if q.state != previous or q.error_delta or q.overflow_delta:
++            logging.info("K1_EDDY_R2.1: %s", describe_batch(msg))
++        return msg
+--- a/extras/upgrade/probe_eddy_current.py
++++ b/extras/upgrade/probe_eddy_current.py
+@@ -39,0 +40,12 @@
++    def require_fresh_temperature(self, mcu):
++        if mcu.is_fileoutput():
++            return
++        comp = self.drift_comp
++        if not getattr(comp, "enabled", False):
++            return
++        now = mcu.estimated_print_time(self.printer.get_reactor().monotonic())
++        ts = comp.temp_sensor.last_temp_read_time
++        temp = comp.get_temperature()
++        if (not all(math.isfinite(v) for v in (now, ts, temp))
++            or ts <= 0. or ts < now - 2.0 or ts > now + 0.25):
++            raise self.printer.command_error("Eddy compensation temperature stale")
+@@ -79,0 +92,3 @@
++        raise self.printer.command_error("R2.1 qualification HOLD: Eddy recalibration disabled")
++
++    def _unqualified_calibration_moves(self, move_speed):
+@@ -83 +98,5 @@
+-        # Start data collection
++        # Calibration itself is not a safe fallback for a disconnected probe.
++        probe_obj = self.printer.lookup_object(self.name)
++        mcu_obj = probe_obj.sensor_helper.get_mcu()
++        mcu_obj.require_eddy_transport()
++        floor = mcu_obj.estimated_print_time(self.printer.get_reactor().monotonic())
+@@ -85,0 +105,2 @@
++        failure = []
++        last = [floor]
+@@ -89 +110,17 @@
+-            msgs.append(msg)
++            if msg.get("errors") != 0 or msg.get("overflows") != 0:
++                failure.append("sensor error or overflow")
++                return False
++            valid = []
++            now = mcu_obj.estimated_print_time(self.printer.get_reactor().monotonic())
++            for ts, freq, z in msg.get("data", ()):
++                if ts < floor:
++                    continue
++                if (not math.isfinite(ts) or not math.isfinite(freq)
++                    or freq <= 0. or ts <= last[0]
++                    or ts < now - .5 or ts > now + .05):
++                    failure.append("invalid or stale calibration sample")
++                    return False
++                last[0] = ts
++                valid.append((ts, freq, z))
++            if valid:
++                msgs.append({"data": valid})
+@@ -91,32 +128,40 @@
+-        self.printer.lookup_object(self.name).add_client(handle_batch)
+-        toolhead.dwell(1.)
+-        self.drift_comp.note_z_calibration_start()
+-        # Move to each 40um position
+-        max_z = 4.0
+-        samp_dist = 0.040
+-        req_zpos = [i*samp_dist for i in range(int(max_z / samp_dist) + 1)]
+-        start_pos = toolhead.get_position()
+-        times = []
+-        for zpos in req_zpos:
+-            # Move to next position (always descending to reduce backlash)
+-            hop_pos = list(start_pos)
+-            hop_pos[2] += zpos + 0.500
+-            move(hop_pos, move_speed)
+-            next_pos = list(start_pos)
+-            next_pos[2] += zpos
+-            move(next_pos, move_speed)
+-            # Note sample timing
+-            start_query_time = toolhead.get_last_move_time() + 0.050
+-            end_query_time = start_query_time + 0.100
+-            toolhead.dwell(0.200)
+-            # Find Z position based on actual commanded stepper position
+-            toolhead.flush_step_generation()
+-            kin_spos = {s.get_name(): s.get_commanded_position()
+-                        for s in kin.get_steppers()}
+-            kin_pos = kin.calc_position(kin_spos)
+-            times.append((start_query_time, end_query_time, kin_pos[2]))
+-        toolhead.dwell(1.0)
+-        toolhead.wait_moves()
+-        self.drift_comp.note_z_calibration_finish()
+-        # Finish data collection
+-        is_finished = True
++        probe_obj.add_client(handle_batch)
++        old_cal_temp = getattr(self.drift_comp, "cal_temp", None)
++        try:
++            toolhead.dwell(1.)
++            self.drift_comp.note_z_calibration_start()
++            # Move to each 40um position
++            max_z = 4.0
++            samp_dist = 0.040
++            req_zpos = [i*samp_dist for i in range(int(max_z / samp_dist) + 1)]
++            start_pos = toolhead.get_position()
++            times = []
++            for zpos in req_zpos:
++                mcu_obj.require_eddy_transport()
++                if failure:
++                    raise self.printer.command_error("Eddy calibration sample failure")
++                # Move to next position (always descending to reduce backlash)
++                hop_pos = list(start_pos)
++                hop_pos[2] += zpos + 0.500
++                move(hop_pos, move_speed)
++                next_pos = list(start_pos)
++                next_pos[2] += zpos
++                move(next_pos, move_speed)
++                # Note sample timing
++                start_query_time = toolhead.get_last_move_time() + 0.050
++                end_query_time = start_query_time + 0.100
++                toolhead.dwell(0.200)
++                # Find Z position based on actual commanded stepper position
++                toolhead.flush_step_generation()
++                kin_spos = {s.get_name(): s.get_commanded_position()
++                            for s in kin.get_steppers()}
++                kin_pos = kin.calc_position(kin_spos)
++                times.append((start_query_time, end_query_time, kin_pos[2]))
++            toolhead.dwell(1.0)
++            toolhead.wait_moves()
++        except Exception:
++            if old_cal_temp is not None:
++                self.drift_comp.cal_temp = old_cal_temp
++            raise
++        finally:
++            is_finished = True
+@@ -133 +178,4 @@
+-        if len(cal) != len(times):
++        mcu_obj.require_eddy_transport()
++        if failure or len(cal) != len(times) or any(len(v) < 12 for v in cal.values()):
++            if old_cal_temp is not None:
++                self.drift_comp.cal_temp = old_cal_temp
+@@ -135,0 +184 @@
++        # Defer temperature SAVE_CONFIG staging until validation of all data.
+@@ -150,0 +200,5 @@
++        raise self.printer.command_error("R2.1 qualification HOLD: Eddy recalibration disabled")
++
++    def _unqualified_post_manual_probe(self, kin_pos):
++        mcu_obj = self.printer.lookup_object(self.name).sensor_helper.get_mcu()
++        mcu_obj.require_eddy_transport()
+@@ -180,0 +235,2 @@
++        mcu_obj.require_eddy_transport()
++        self.drift_comp.note_z_calibration_finish()
+@@ -192,0 +249,4 @@
++        raise gcmd.error("R2.1 qualification HOLD: Eddy recalibration disabled")
++
++    def _unqualified_eddy_calibration(self, gcmd):
++        self.printer.lookup_object(self.name).sensor_helper.get_mcu().require_eddy_transport()
+@@ -211,0 +272,11 @@
++        # A new gather must not consume an old session's queued data.
++        mcu = sensor_helper.get_mcu()
++        mcu.require_eddy_transport()
++        calibration.require_fresh_temperature(mcu)
++        now = printer.get_reactor().monotonic()
++        self._sample_floor = mcu.estimated_print_time(now)
++        if not math.isfinite(self._sample_floor):
++            raise printer.command_error("Invalid Eddy clock mapping")
++        self._window = ldc1612.EddyVerifiedWindow(self._sample_floor)
++        self._sample_failure = None
++        self._active = False
+@@ -216 +287,16 @@
+-        sensor_helper.add_client(self._add_measurement)
++        # Establish a qualified stream BEFORE mesh/probe movement.
++        reactor = printer.get_reactor()
++        deadline = reactor.monotonic() + 3.
++        try:
++            sensor_helper.add_client(self._add_measurement)
++            while not self._window.ready and not self._sample_failure:
++                mcu.require_eddy_transport()
++                now = reactor.monotonic()
++                if now >= deadline:
++                    break
++                reactor.pause(min(now + .01, deadline))
++            self._require_samples_available()
++            self._active = True
++        except Exception:
++            self.finish()
++            raise
+@@ -221,2 +307,17 @@
+-        self._samples.append(msg)
+-        self._check_samples()
++        mcu = self._sensor_helper.get_mcu()
++        current = mcu.estimated_print_time(
++            self._printer.get_reactor().monotonic())
++        fresh = self._window.consume(msg, current)
++        if self._window.failure:
++            self._sample_failure = self._window.failure
++        elif fresh:
++            self._samples.append(dict(msg, data=fresh))
++            try:
++                self._check_samples()
++            except Exception:
++                logging.exception("Eddy R2.1 sample conversion failed")
++                self._sample_failure = "sample conversion failed"
++        if self._sample_failure:
++            if self._active:
++                mcu.eddy_r2_fault(self._sample_failure)
++            return False
+@@ -224,0 +326 @@
++        self._active = False
+@@ -225,0 +328,24 @@
++    def _require_samples_available(self):
++        mcu = self._sensor_helper.get_mcu()
++        mcu.require_eddy_transport()
++        self._calibration.require_fresh_temperature(mcu)
++        if self._sample_failure:
++            raise self._printer.command_error("probe_eddy_current: " + self._sample_failure)
++        try:
++            self._window.require(mcu.estimated_print_time(
++                self._printer.get_reactor().monotonic()))
++        except ValueError as exc:
++            raise self._printer.command_error("probe_eddy_current: " + str(exc))
++    def require_through(self, print_time):
++        # Wait for a verified batch covering the native trigger, so errors
++        # accumulated during descent cannot be hidden by an early result.
++        reactor = self._printer.get_reactor()
++        deadline = reactor.monotonic() + 1.
++        while True:
++            self._require_samples_available()
++            if self._window.last >= print_time:
++                return
++            now = reactor.monotonic()
++            if now >= deadline:
++                raise self._printer.command_error("Eddy native trigger not covered by fresh stream")
++            reactor.pause(min(now + .01, deadline))
+@@ -229,0 +356,2 @@
++        # Wall clock bound in addition to MCU time (which may stop advancing).
++        deadline = reactor.monotonic() + 10.
+@@ -230,0 +359 @@
++            self._require_samples_available()
+@@ -234 +363,2 @@
+-            if est_print_time > end_time + 1.0:
++            if (not math.isfinite(est_print_time)
++                or systime >= deadline or est_print_time > end_time + 1.0):
+@@ -242,0 +373 @@
++        times = []
+@@ -255,0 +387 @@
++                    times.append(time)
+@@ -257,2 +389,7 @@
+-        if not samp_count:
+-            # No sensor readings - raise error in pull_probed()
++        # LDC1612 is configured at 250 Hz. Require at least half the
++        # expected window's samples (and at least two) before accepting it.
++        # Missing samples cannot turn a single reading into a valid mesh.
++        minimum = max(2, int((end_time - start_time) * 250 * 0.5))
++        if (samp_count < minimum or times[0] - start_time > .016
++            or end_time - times[-1] > .016
++            or any(b - a > .016 for a, b in zip(times, times[1:]))):
+@@ -281,0 +419,7 @@
++        try:
++            return self._pull_probed()
++        except Exception:
++            self._sensor_helper.get_mcu().eddy_r2_fault("Eddy probe samples not verified")
++            raise
++    def _pull_probed(self):
++        self._require_samples_available()
+@@ -282,0 +427 @@
++        self._require_samples_available()
+@@ -285 +430 @@
+-            if sensor_z is None:
++            if sensor_z is None or not math.isfinite(sensor_z):
+@@ -305,0 +451 @@
++    _eddy_r2_endstop = True
+@@ -322,0 +469,36 @@
++    def eddy_r2_validate_home(self):
++        if self._mcu.is_fileoutput():
++            return
++        self._eddy_r2_validated_at = None
++        self._mcu.require_eddy_transport()
++        # Native home_rails queues a retract before its second pass. The old
++        # stationary check could sample the previous trigger or moving bed.
++        # Drain only already-planned motion; do not set coordinates or move.
++        toolhead = self._printer.lookup_object("toolhead")
++        toolhead.wait_moves()
++        self._mcu.require_eddy_transport()
++        now = self._printer.get_reactor().monotonic()
++        planned, executed, empty = toolhead.check_busy(now)
++        if (not empty or not math.isfinite(planned)
++            or not math.isfinite(executed) or planned > executed):
++            raise self._printer.command_error("Eddy clearance requires completed motion")
++        logging.info("Eddy R2.4 preflight: motion drained planned=%.6f executed=%.6f",
++                     planned, executed)
++        self._calibration.require_fresh_temperature(self._mcu)
++        if self._gather is None:
++            raise self._printer.command_error("Eddy homing requires active qualified gather")
++        self._gather._require_samples_available()
++        helper = self._printer.lookup_object("eddy_z_acquire")
++        probe_obj = self._printer.lookup_object(helper.probe_name)
++        if probe_obj.sensor_helper is not self._sensor_helper:
++            raise self._printer.command_error("Eddy homing sensor identity mismatch")
++        gcode = self._printer.lookup_object("gcode")
++        cmd = gcode.create_gcode_command("EDDY_HOME_STATUS", "EDDY_HOME_STATUS", {})
++        freq = helper._fresh_frequency(cmd, probe_obj, 25, 3., worst_case=True)
++        threshold = self._calibration.height_to_freq(self._z_offset)
++        if not math.isfinite(threshold) or not math.isfinite(freq) or freq >= threshold:
++            raise self._printer.command_error(
++                "Eddy homing start not clear: worst=%.3f threshold=%.3f" % (freq, threshold))
++        logging.info("Eddy R2.4 clearance: worst=%.3f threshold=%.3f", freq, threshold)
++        self._gather._require_samples_available()
++        self._eddy_r2_validated_at = self._printer.get_reactor().monotonic()
+@@ -324,0 +507,11 @@
++        self._mcu.require_eddy_transport()
++        self._calibration.require_fresh_temperature(self._mcu)
++        if not self._mcu.is_fileoutput():
++            stamp = getattr(self, "_eddy_r2_validated_at", None)
++            self._eddy_r2_validated_at = None
++            now = self._printer.get_reactor().monotonic()
++            if stamp is None or not 0. <= now - stamp <= .5:
++                raise self._printer.command_error("Eddy homing freshness token missing or expired")
++            if self._gather is None:
++                raise self._printer.command_error("Eddy homing requires active qualified gather")
++            self._gather._require_samples_available()
+@@ -325,0 +519 @@
++        self._home_start_print_time = print_time
+@@ -333,0 +528 @@
++        self._mcu.require_eddy_transport()
+@@ -335,0 +531,2 @@
++        logging.info("Eddy R2.4 native result: reason=%s start=%.6f trigger=%.6f end=%.6f",
++                     res, self._home_start_print_time, trigger_time, home_end_time)
+@@ -342 +539 @@
+-            return 0.
++            raise self._printer.command_error("Eddy native homing did not trigger")
+@@ -344,0 +542,9 @@
++        self._mcu.require_eddy_transport()
++        self._calibration.require_fresh_temperature(self._mcu)
++        if (not math.isfinite(trigger_time) or trigger_time <= 0.
++            or trigger_time < self._home_start_print_time
++            or trigger_time > home_end_time + 0.005):
++            raise self._printer.command_error("Eddy trigger outside current homing window")
++        if self._gather is None:
++            raise self._printer.command_error("Missing qualified gather during Eddy homing")
++        self._gather.require_through(trigger_time)
+@@ -348 +554,14 @@
+-        return False # XXX
++        if self._mcu.is_fileoutput():
++            return False
++        self._mcu.require_eddy_transport()
++        helper = self._printer.lookup_object("eddy_z_acquire")
++        probe_obj = self._printer.lookup_object(helper.probe_name)
++        if probe_obj.sensor_helper is not self._sensor_helper:
++            raise self._printer.command_error("Eddy query sensor identity mismatch")
++        gcode = self._printer.lookup_object("gcode")
++        cmd = gcode.create_gcode_command("QUERY_PROBE", "QUERY_PROBE", {})
++        freq = helper._fresh_frequency(cmd, probe_obj, 25, 3., worst_case=True)
++        threshold = self._calibration.height_to_freq(self._z_offset)
++        if not math.isfinite(threshold):
++            raise self._printer.command_error("Invalid Eddy trigger threshold")
++        return freq >= threshold
+@@ -354,2 +573,5 @@
+-        if not self._trigger_time:
+-            return trig_pos
++        if trig_pos is None or not self._trigger_time:
++            if self._mcu.is_fileoutput():
++                return trig_pos
++            self._mcu.eddy_r2_fault("missing native probe trigger")
++            raise self._printer.command_error("Eddy native probe trigger missing")
+@@ -393,0 +616 @@
++        self._gather._require_samples_available()
+--- a/extras/upgrade/temperature_probe.py
++++ b/extras/upgrade/temperature_probe.py
+@@ -351,0 +352,3 @@
++        raise gcmd.error("R2.1 qualification HOLD: thermal drift recalibration disabled")
++
++    def _unqualified_temperature_calibrate(self, gcmd):
+@@ -565,0 +569,3 @@
++        raise self.printer.command_error("R2.1 qualification HOLD: thermal drift recalibration disabled")
++
++    def _unqualified_collect_sample(self, kin_pos, tool_zero_z, speeds):
+--- a/mcu.py
++++ b/mcu.py
+@@ -118 +118 @@
+-    def stop(self):
++    def stop(self, query_reason=None):
+@@ -123,2 +123,8 @@
+-        params = self._trsync_query_cmd.send([self._oid,
+-                                              self.REASON_HOST_REQUEST])
++        mixed_eddy = query_reason is not None
++        if query_reason is None:
++            query_reason = self.REASON_HOST_REQUEST
++        params = self._trsync_query_cmd.send([self._oid, query_reason])
++        if mixed_eddy and (not isinstance(params, dict)
++                           or type(params.get('trigger_reason')) is not int):
++            raise self._mcu.get_printer().command_error(
++                "Eddy mixed trsync peer response absent or invalid")
+--- a/upgrade/mcu.py
++++ b/upgrade/mcu.py
+@@ -235,0 +236 @@
++        self._eddy_r24_mixed = False
+@@ -271 +272,12 @@
+-        ffi_lib.trdispatch_start(self._trdispatch, etrsync.REASON_HOST_REQUEST)
++        self._eddy_r24_mixed = (
++            self._mcu.get_name() == 'eddy'
++            and any(isinstance(t, creality_mcu.MCU_trsync)
++                    for t in self._trsyncs[1:]))
++        reason = etrsync.REASON_HOST_REQUEST
++        if self._eddy_r24_mixed:
++            # C dispatch broadcasts one numeric reason to all MCUs. Eddy's
++            # host-request=2 collides with Creality's communications timeout.
++            # Use 3 (legacy host-request / upgrade past-end) for propagation.
++            # The Eddy origin MUST still independently report native hit=1.
++            reason = creality_mcu.MCU_trsync.REASON_HOST_REQUEST
++        ffi_lib.trdispatch_start(self._trdispatch, reason)
+@@ -281,0 +294,21 @@
++        if self._eddy_r24_mixed and not self._mcu.is_fileoutput():
++            res = []
++            for i, trsync in enumerate(self._trsyncs):
++                if isinstance(trsync, creality_mcu.MCU_trsync):
++                    # Abort an untriggered peer with a *different* reason,
++                    # preserving evidence of the earlier propagated stop.
++                    r = trsync.stop(query_reason=trsync.REASON_PAST_END_TIME)
++                    expected = trsync.REASON_HOST_REQUEST
++                else:
++                    r = trsync.stop()
++                    expected = (trsync.REASON_ENDSTOP_HIT if i == 0
++                                else trsync.REASON_PAST_END_TIME)
++                res.append((r, expected))
++            logging.info("Eddy R2.4 mixed trsync results (actual,expected): %s", res)
++            if res[0][0] >= MCU_trsync.REASON_COMMS_TIMEOUT:
++                return res[0][0]
++            if any(actual != expected for actual, expected in res):
++                # Includes real legacy timeout=2, untriggered/aborted peer,
++                # missing native hit, and any unknown outcome.
++                return MCU_trsync.REASON_COMMS_TIMEOUT
++            return MCU_trsync.REASON_ENDSTOP_HIT
+@@ -565,0 +599,2 @@
++        if self._name == 'eddy':
++            self._serial._eddy_r2_owner = self
+@@ -615,0 +651,8 @@
++        # K1 Max Eddy R2: this is the Z virtual endstop, not an optional
++        # telemetry device. Do not enter the fork's non-critical reconnect
++        # path until trigger dispatch, bulk data, and clock epochs are proven
++        # safe across a USB reset. Keep the user config intact.
++        if self._name == 'eddy' and self.is_non_critical:
++            logging.warning("K1_EDDY_R2: Eddy is safety-critical; "
++                            "full restart required after communication loss")
++            self.is_non_critical = False
+@@ -662,0 +706,7 @@
++        if self._name == 'eddy':
++            self._shutdown_msg = str(params.get("static_string_id", "unknown"))
++            # This Creality printer API accepts one argument, not two.
++            self._printer.invoke_async_shutdown(
++                "MCU 'eddy' shutdown; full firmware restart required")
++            logging.error("Eddy MCU shutdown: %s", params)
++            return
+@@ -674,0 +725,5 @@
++        if self._name == 'eddy' and not self._is_shutdown:
++            self._is_timeout = True
++            self._printer.invoke_async_shutdown(
++                "MCU 'eddy' spontaneous restart; full firmware restart required")
++            return
+@@ -709,0 +765,4 @@
++        # Defensive guard even if a caller incorrectly selects this path.
++        if self._name == 'eddy':
++            self.eddy_r2_fault("communication lost")
++            return
+@@ -807,0 +867,5 @@
++        # Never reuse an Eddy session's old command wrappers or samples.
++        # The normal Klipper restart constructs a new printer object graph.
++        if self._name == 'eddy':
++            logging.warning("K1_EDDY_R2: refusing in-process Eddy reconnect")
++            return False
+@@ -1090 +1154,18 @@
+-        offset, freq = self._clocksync.calibrate_clock(print_time, eventtime)
++        # Check Eddy's clock health before deriving another clock mapping.
++        # The stock critical-MCU shutdown remains the terminal safety path.
++        if self._name == 'eddy' and not self.is_fileoutput():
++            if self._is_timeout:
++                return
++            if not self._eddy_r2_transport_ok():
++                self.eddy_r2_fault("transport unavailable")
++                return
++        if self._name == 'eddy' and not self.is_fileoutput():
++            try:
++                offset, freq = self._clocksync.calibrate_clock(print_time, eventtime)
++                if not math.isfinite(offset) or not math.isfinite(freq) or freq <= 0.:
++                    raise ValueError("invalid clock regression")
++            except (ArithmeticError, ValueError, TypeError):
++                self.eddy_r2_fault("invalid Eddy clock regression")
++                return
++        else:
++            offset, freq = self._clocksync.calibrate_clock(print_time, eventtime)
+@@ -1107,0 +1189,30 @@
++    def eddy_r2_fault(self, reason):
++        # Terminal latch. Never tear down a live trdispatch serialqueue.
++        if not self._is_timeout:
++            self._is_timeout = True
++            logging.error("Eddy R2 containment: %s", reason)
++            self._printer.invoke_shutdown(
++                "Eddy communication or probe failure; full firmware restart required")
++    def _eddy_r2_transport_ok(self):
++        thread = self._serial.background_thread
++        if (self._name != 'eddy' or self._is_shutdown or self._is_timeout
++            or self.non_critical_disconnected or self._steppersync is None
++            or self._serial.serialqueue is None or thread is None
++            or not thread.is_alive() or not self._clocksync.is_active()):
++            return False
++        try:
++            # By-id existence alone does not prove the open FD is current.
++            actual = os.fstat(self._serial.serial_dev.fileno())
++            expected = os.stat(self._serialport)
++            return (actual.st_dev, actual.st_ino, actual.st_rdev) == (
++                expected.st_dev, expected.st_ino, expected.st_rdev)
++        except (OSError, ValueError, AttributeError):
++            return False
++    def require_eddy_transport(self):
++        if self.is_fileoutput():
++            return
++        if not self._eddy_r2_transport_ok() or self._printer.is_shutdown():
++            if self._name == 'eddy' and self._steppersync is not None:
++                self.eddy_r2_fault("transport guard rejected operation")
++            raise self._printer.command_error(
++                "Eddy transport unavailable; restart and verify before probing")
+--- a/upgrade/serialhdl.py
++++ b/upgrade/serialhdl.py
+@@ -48 +48,6 @@
+-                completion = self.pending_notifications.pop(response.notify_id)
++                if getattr(self, "_eddy_r2_owner", None) is not None:
++                    completion = self.pending_notifications.pop(response.notify_id, None)
++                    if completion is None:
++                        continue # late ACK after terminal deadline
++                else:
++                    completion = self.pending_notifications.pop(response.notify_id)
+@@ -272,0 +278 @@
++        owner = getattr(self, "_eddy_r2_owner", None)
+@@ -273,0 +280,4 @@
++            if owner is not None:
++                if owner._steppersync is not None:
++                    owner.eddy_r2_fault("serial queue missing")
++                self._error("Eddy serial queue missing")
+@@ -281 +291,8 @@
+-        params = completion.wait()
++        if owner is None:
++            params = completion.wait()
++        else:
++            params = completion.wait(self.reactor.monotonic() + 5.)
++            if params is None:
++                self.pending_notifications.pop(nid, None)
++                if owner._steppersync is not None:
++                    owner.eddy_r2_fault("serial ACK deadline exceeded")
+@@ -283 +300,2 @@
+-            self._error("Serial connection closed")
++            self._error("Serial connection closed" if owner is None else
++                        "Eddy serial connection closed or ACK timed out")
