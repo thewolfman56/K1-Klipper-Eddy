@@ -1,0 +1,138 @@
+--- a/extras/auto_addr_wrapper.py
++++ b/extras/auto_addr_wrapper.py
+@@ -427,0 +428,2 @@
++        if self.printer.is_shutdown():
++            return
+@@ -436,0 +439,2 @@
++        if self.printer.is_shutdown():
++            return
+@@ -573,0 +578,2 @@
++                if self.printer.is_shutdown():
++                    return
+--- a/extras/homing.py
++++ b/extras/homing.py
+@@ -85 +85,2 @@
+-        except Exception:
++        except Exception as exc:
++            logging.exception("Eddy R2.4 homing move failed before containment")
+@@ -89 +90 @@
+-                es.get_mcu().eddy_r2_fault("Eddy homing failed")
++                es.get_mcu().eddy_r2_fault("Eddy homing failed: %s" % (exc,))
+@@ -192 +193 @@
+-                    raise self.printer.command_error("Eddy homing move failed")
++                    raise self.printer.command_error(error)
+@@ -238 +239,2 @@
+-        except Exception:
++        except Exception as exc:
++            logging.exception("Eddy R2.4 home rails failed before containment")
+@@ -240 +242 @@
+-                es.get_mcu().eddy_r2_fault("Eddy Z reference not verified")
++                es.get_mcu().eddy_r2_fault("Eddy Z reference not verified: %s" % (exc,))
+--- a/extras/tmc.py
++++ b/extras/tmc.py
+@@ -173,0 +174,2 @@
++        if self.printer.is_shutdown():
++            return self.printer.get_reactor().NEVER
+@@ -308,0 +311,3 @@
++        if self.printer.is_shutdown():
++            self.mcu_phase_offset = None
++            return
+@@ -330,0 +336,2 @@
++        if self.printer.is_shutdown():
++            return
+--- a/extras/tmc_uart.py
++++ b/extras/tmc_uart.py
+@@ -177,0 +178,3 @@
++        if not isinstance(params, dict) or 'read' not in params:
++            raise self.mcu.get_printer().command_error(
++                "TMC UART read failed: no response for oid=%s reg=%s" % (self.oid, reg))
+@@ -186 +189,4 @@
+-        self.tmcuart_send_cmd.send([self.oid, msg, 0], minclock=minclock)
++        params = self.tmcuart_send_cmd.send([self.oid, msg, 0], minclock=minclock)
++        if not isinstance(params, dict):
++            raise self.mcu.get_printer().command_error(
++                "TMC UART write failed: no response for oid=%s reg=%s" % (self.oid, reg))
+--- a/extras/upgrade/probe_eddy_current.py
++++ b/extras/upgrade/probe_eddy_current.py
+@@ -471,0 +472 @@
++        self._eddy_r2_validated_at = None
+@@ -472,0 +474,13 @@
++        # Native home_rails queues a retract before its second pass. The old
++        # stationary check could sample the previous trigger or moving bed.
++        # Drain only already-planned motion; do not set coordinates or move.
++        toolhead = self._printer.lookup_object("toolhead")
++        toolhead.wait_moves()
++        self._mcu.require_eddy_transport()
++        now = self._printer.get_reactor().monotonic()
++        planned, executed, empty = toolhead.check_busy(now)
++        if (not empty or not math.isfinite(planned)
++            or not math.isfinite(executed) or planned > executed):
++            raise self._printer.command_error("Eddy clearance requires completed motion")
++        logging.info("Eddy R2.4 preflight: motion drained planned=%.6f executed=%.6f",
++                     planned, executed)
+@@ -485,2 +499,4 @@
+-        if not math.isfinite(threshold) or freq >= threshold:
+-            raise self._printer.command_error("Eddy homing start not clear")
++        if not math.isfinite(threshold) or not math.isfinite(freq) or freq >= threshold:
++            raise self._printer.command_error(
++                "Eddy homing start not clear: worst=%.3f threshold=%.3f" % (freq, threshold))
++        logging.info("Eddy R2.4 clearance: worst=%.3f threshold=%.3f", freq, threshold)
+@@ -514,0 +531,2 @@
++        logging.info("Eddy R2.4 native result: reason=%s start=%.6f trigger=%.6f end=%.6f",
++                     res, self._home_start_print_time, trigger_time, home_end_time)
+--- a/mcu.py
++++ b/mcu.py
+@@ -118 +118 @@
+-    def stop(self):
++    def stop(self, query_reason=None):
+@@ -123,2 +123,8 @@
+-        params = self._trsync_query_cmd.send([self._oid,
+-                                              self.REASON_HOST_REQUEST])
++        mixed_eddy = query_reason is not None
++        if query_reason is None:
++            query_reason = self.REASON_HOST_REQUEST
++        params = self._trsync_query_cmd.send([self._oid, query_reason])
++        if mixed_eddy and (not isinstance(params, dict)
++                           or type(params.get('trigger_reason')) is not int):
++            raise self._mcu.get_printer().command_error(
++                "Eddy mixed trsync peer response absent or invalid")
+--- a/upgrade/mcu.py
++++ b/upgrade/mcu.py
+@@ -235,0 +236 @@
++        self._eddy_r24_mixed = False
+@@ -271 +272,12 @@
+-        ffi_lib.trdispatch_start(self._trdispatch, etrsync.REASON_HOST_REQUEST)
++        self._eddy_r24_mixed = (
++            self._mcu.get_name() == 'eddy'
++            and any(isinstance(t, creality_mcu.MCU_trsync)
++                    for t in self._trsyncs[1:]))
++        reason = etrsync.REASON_HOST_REQUEST
++        if self._eddy_r24_mixed:
++            # C dispatch broadcasts one numeric reason to all MCUs. Eddy's
++            # host-request=2 collides with Creality's communications timeout.
++            # Use 3 (legacy host-request / upgrade past-end) for propagation.
++            # The Eddy origin MUST still independently report native hit=1.
++            reason = creality_mcu.MCU_trsync.REASON_HOST_REQUEST
++        ffi_lib.trdispatch_start(self._trdispatch, reason)
+@@ -281,0 +294,21 @@
++        if self._eddy_r24_mixed and not self._mcu.is_fileoutput():
++            res = []
++            for i, trsync in enumerate(self._trsyncs):
++                if isinstance(trsync, creality_mcu.MCU_trsync):
++                    # Abort an untriggered peer with a *different* reason,
++                    # preserving evidence of the earlier propagated stop.
++                    r = trsync.stop(query_reason=trsync.REASON_PAST_END_TIME)
++                    expected = trsync.REASON_HOST_REQUEST
++                else:
++                    r = trsync.stop()
++                    expected = (trsync.REASON_ENDSTOP_HIT if i == 0
++                                else trsync.REASON_PAST_END_TIME)
++                res.append((r, expected))
++            logging.info("Eddy R2.4 mixed trsync results (actual,expected): %s", res)
++            if res[0][0] >= MCU_trsync.REASON_COMMS_TIMEOUT:
++                return res[0][0]
++            if any(actual != expected for actual, expected in res):
++                # Includes real legacy timeout=2, untriggered/aborted peer,
++                # missing native hit, and any unknown outcome.
++                return MCU_trsync.REASON_COMMS_TIMEOUT
++            return MCU_trsync.REASON_ENDSTOP_HIT
